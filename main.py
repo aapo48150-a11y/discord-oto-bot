@@ -5,9 +5,9 @@ from flask import Flask
 from threading import Thread
 
 TOKEN = os.environ.get("MTI3OTA5OTM0MzQ1NDA3Njk1OA.G6FJY9.BXGXssyI53n-VdFyEpTM2TipXvMTQ1bTJlrUKw")
-CHANNEL_ID = os.environ.get("1498820721928044614")
+CHANNEL_ID = os.environ.get("1585073425540583630")
 MESAJ = os.environ.get("MESAJ", "# 0 LO")
-BEKLEME_SURESI = int(os.environ.get("BEKLEME_SURESI", 5))
+BEKLEME_SURESI = int(os.environ.get("BEKLEME_SURESI", 30))
 
 app = Flask(__name__)
 
