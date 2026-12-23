@@ -4,7 +4,7 @@ import requests
 from flask import Flask
 from threading import Thread
 
-TOKEN = os.environ.get("MTI3OTA5OTM0MzQ1NDA3Njk1OA.G6FJY9.BXGXssyI53n-VdFyEpTM2TipXvMTQ1bTJlrUKw")
+TOKEN = os.environ.get("MTI3OTA5OTM0MzQ1NDA3Njk1OA.GEz_C2.CWD0oS0cl5EUbn2FvfVZAhsiL8m70q3rDoYOcc")
 CHANNEL_ID = os.environ.get("1585073425540583630")
 MESAJ = os.environ.get("MESAJ", "# 0 LO")
 BEKLEME_SURESI = int(os.environ.get("BEKLEME_SURESI", 30))
