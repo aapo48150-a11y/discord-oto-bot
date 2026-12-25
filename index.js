@@ -1,11 +1,13 @@
 const {
   default: makeWASocket,
   useMultiFileAuthState,
+  fetchLatestBaileysVersion,
   Browsers,
   DisconnectReason
 } = require("@whiskeysockets/baileys");
 const pino = require("pino");
 const express = require("express");
+const QRCode = require("qrcode");
 const fs = require("fs");
 const path = require("path");
 
@@ -17,6 +19,7 @@ let sock = null;
 let baglantiDurumu = "BAŞLATILIYOR";
 let calismaDurumu = "DURDURULDU";
 let pairingCodeStr = "";
+let qrResimUrl = "";
 let mesajDongusu = null;
 let mesajSayaci = 0;
 let grupListesi = [];
@@ -29,7 +32,6 @@ let botAyarlari = {
   mesajlar: ""
 };
 
-// Klasörü silmeden sadece içindeki dosyaları güvenli temizler (ENOENT hatasını önler)
 function klasorTemizle() {
   if (!fs.existsSync("auth_info")) {
     fs.mkdirSync("auth_info", { recursive: true });
@@ -48,12 +50,14 @@ async function botuBaslat() {
     if (!fs.existsSync("auth_info")) fs.mkdirSync("auth_info", { recursive: true });
 
     const { state, saveCreds } = await useMultiFileAuthState("auth_info");
+    const { version } = await fetchLatestBaileysVersion();
 
     sock = makeWASocket({
+      version,
       logger: pino({ level: "silent" }),
       printQRInTerminal: false,
       auth: state,
-      browser: Browsers.ubuntu("Chrome"),
+      browser: Browsers.macOS("Desktop"),
       syncFullHistory: false
     });
 
@@ -68,11 +72,16 @@ async function botuBaslat() {
     });
 
     sock.ev.on("connection.update", async (update) => {
-      const { connection, lastDisconnect } = update;
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr && !pairingCodeStr) {
+        qrResimUrl = await QRCode.toDataURL(qr);
+      }
 
       if (connection === "open") {
         baglantiDurumu = "BAĞLI";
         pairingCodeStr = "";
+        qrResimUrl = "";
         sonHata = "";
         console.log("WhatsApp Bağlandı!");
       }
@@ -87,6 +96,8 @@ async function botuBaslat() {
 
         if (!tekrarBaglan || statusCode === 401 || statusCode === 405) {
           klasorTemizle();
+          pairingCodeStr = "";
+          qrResimUrl = "";
         }
 
         setTimeout(botuBaslat, 3000);
@@ -95,7 +106,6 @@ async function botuBaslat() {
   } catch (err) {
     baglantiDurumu = "HATA";
     sonHata = err.message;
-    console.error("Başlatma hatası:", err);
   }
 }
 
@@ -106,6 +116,7 @@ app.get("/api/durum", (req, res) => {
     baglantiDurumu,
     calismaDurumu,
     pairingCodeStr,
+    qrResimUrl,
     mesajSayaci,
     grupListesi,
     sonHata
@@ -119,13 +130,14 @@ app.post("/api/kod-al", async (req, res) => {
       return res.status(400).json({ hata: "Geçerli bir numara girin (Ülke koduyla bitişik yazın)" });
     }
     if (!sock) {
-      return res.status(400).json({ hata: "Soket hazır değil. Hata: " + (sonHata || "Bekleniyor...") });
+      return res.status(400).json({ hata: "Soket hazır değil, 5 saniye bekleyin." });
     }
     if (sock.authState.creds.registered) {
       return res.status(400).json({ hata: "Zaten bağlı bir oturum var. Önce Sil butonuna basın." });
     }
     const kod = await sock.requestPairingCode(numara);
     pairingCodeStr = kod?.match(/.{1,4}/g)?.join("-") || kod;
+    qrResimUrl = "";
     res.json({ kod: pairingCodeStr });
   } catch (err) {
     res.status(500).json({ hata: "Kod alınamadı: " + err.message });
@@ -213,6 +225,7 @@ app.post("/api/sil", async (req, res) => {
     }
     klasorTemizle();
     pairingCodeStr = "";
+    qrResimUrl = "";
     grupListesi = [];
     mesajSayaci = 0;
     setTimeout(botuBaslat, 1500);
@@ -273,6 +286,11 @@ app.get("/", (req, res) => {
       border-radius: 10px; text-align: center; font-size: 22px; font-weight: bold;
       letter-spacing: 3px; color: #00e676; display: none;
     }
+    .qr-kutu {
+      margin-top: 12px; text-align: center; display: none;
+      background: #fff; padding: 10px; border-radius: 12px; width: 220px; margin-left: auto; margin-right: auto;
+    }
+    .qr-kutu img { width: 100%; display: block; }
     .hata-kutu {
       margin-top: 10px; padding: 10px; background: #2e1519; border: 1px solid #ff1744;
       border-radius: 8px; font-size: 12px; color: #ff8a80; display: none;
@@ -319,6 +337,7 @@ app.get("/", (req, res) => {
     <input type="text" id="telefonInput" placeholder="905551112233">
     <button class="btn-green" onclick="kodAl()">🔢 Kod Al</button>
     <div id="kodKutusu" class="kod-kutu"></div>
+    <div id="qrKutusu" class="qr-kutu"><img id="qrImg" src="" /></div>
 
     <div id="grupListesiKutusu" class="grup-listesi"></div>
 
@@ -367,6 +386,14 @@ app.get("/", (req, res) => {
           kodKutusu.textContent = data.pairingCodeStr;
         } else {
           kodKutusu.style.display = 'none';
+        }
+
+        const qrKutusu = document.getElementById('qrKutusu');
+        if (data.qrResimUrl && !data.pairingCodeStr) {
+          qrKutusu.style.display = 'block';
+          document.getElementById('qrImg').src = data.qrResimUrl;
+        } else {
+          qrKutusu.style.display = 'none';
         }
       } catch (e) {}
     }
