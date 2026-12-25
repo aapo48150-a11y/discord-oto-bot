@@ -7,6 +7,7 @@ const {
 const pino = require("pino");
 const express = require("express");
 const fs = require("fs");
+const path = require("path");
 
 const app = express();
 app.use(express.json());
@@ -28,10 +29,23 @@ let botAyarlari = {
   mesajlar: ""
 };
 
+// Klasörü silmeden sadece içindeki dosyaları güvenli temizler (ENOENT hatasını önler)
+function klasorTemizle() {
+  if (!fs.existsSync("auth_info")) {
+    fs.mkdirSync("auth_info", { recursive: true });
+    return;
+  }
+  for (const dosya of fs.readdirSync("auth_info")) {
+    try {
+      fs.unlinkSync(path.join("auth_info", dosya));
+    } catch (e) {}
+  }
+}
+
 async function botuBaslat() {
   try {
     baglantiDurumu = "HAZIRLANIYOR";
-    if (!fs.existsSync("auth_info")) fs.mkdirSync("auth_info");
+    if (!fs.existsSync("auth_info")) fs.mkdirSync("auth_info", { recursive: true });
 
     const { state, saveCreds } = await useMultiFileAuthState("auth_info");
 
@@ -46,7 +60,12 @@ async function botuBaslat() {
     baglantiDurumu = "KOD BEKLİYOR";
     sonHata = "";
 
-    sock.ev.on("creds.update", saveCreds);
+    sock.ev.on("creds.update", async () => {
+      try {
+        if (!fs.existsSync("auth_info")) fs.mkdirSync("auth_info", { recursive: true });
+        await saveCreds();
+      } catch (e) {}
+    });
 
     sock.ev.on("connection.update", async (update) => {
       const { connection, lastDisconnect } = update;
@@ -67,7 +86,7 @@ async function botuBaslat() {
         const tekrarBaglan = statusCode !== DisconnectReason.loggedOut;
 
         if (!tekrarBaglan || statusCode === 401 || statusCode === 405) {
-          fs.rmSync("auth_info", { recursive: true, force: true });
+          klasorTemizle();
         }
 
         setTimeout(botuBaslat, 3000);
@@ -97,7 +116,7 @@ app.post("/api/kod-al", async (req, res) => {
   try {
     const numara = (req.body.numara || "").replace(/\D/g, "");
     if (!numara || numara.length < 10) {
-      return res.status(400).json({ hata: "Geçerli bir numara girin (Örn: 905xxxxxxxxx veya ülke koduyla)" });
+      return res.status(400).json({ hata: "Geçerli bir numara girin (Ülke koduyla bitişik yazın)" });
     }
     if (!sock) {
       return res.status(400).json({ hata: "Soket hazır değil. Hata: " + (sonHata || "Bekleniyor...") });
@@ -192,7 +211,7 @@ app.post("/api/sil", async (req, res) => {
     if (sock) {
       try { sock.end(undefined); } catch (e) {}
     }
-    fs.rmSync("auth_info", { recursive: true, force: true });
+    klasorTemizle();
     pairingCodeStr = "";
     grupListesi = [];
     mesajSayaci = 0;
