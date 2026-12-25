@@ -308,7 +308,7 @@ app.get("/", (req, res) => {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>NEXUS WA • Kontrol Merkezi</title>
+  <title>SORUNSUZ TEAM • Kontrol Merkezi</title>
   <style>
     * { box-sizing: border-box; font-family: 'Inter', 'Segoe UI', sans-serif; }
     body {
@@ -408,7 +408,7 @@ app.get("/", (req, res) => {
 <body>
   <div class="container">
     <div class="header">
-      <div class="brand">NEXUS WA</div>
+      <div class="brand">SORUNSUZ TEAM</div>
       <div class="badges">
         <span id="bBaglanti" class="badge off">BEKLİYOR</span>
         <button class="btn-danger" style="padding: 4px 10px; font-size: 11px;" onclick="sil()">Sıfırla</button>
@@ -507,7 +507,6 @@ app.get("/", (req, res) => {
         bBag.textContent = d.baglantiDurumu;
         bBag.className = 'badge ' + (d.baglantiDurumu === 'BAĞLI' ? 'on' : 'off');
 
-        // Bağlıysa QR/Kod kartını gizle, ekran ferahlasın
         document.getElementById('baglantiKarti').style.display = d.baglantiDurumu === 'BAĞLI' ? 'none' : 'block';
 
         const bMes = document.getElementById('bMesaj');
@@ -639,5 +638,5 @@ app.get("/", (req, res) => {
   `);
 });
 
-app.listen(port, () => console.log("NEXUS WA aktif: " + port));
+app.listen(port, () => console.log("SORUNSUZ TEAM aktif: " + port));
 botuBaslat();
