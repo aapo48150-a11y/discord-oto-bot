@@ -1,0 +1,15 @@
+{
+  "name": "whatsapp-bot-panel",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "express": "^4.18.2",
+    "mongodb": "^6.5.0",
+    "pino": "^8.19.0",
+    "qrcode": "^1.5.3"
+  }
+}
