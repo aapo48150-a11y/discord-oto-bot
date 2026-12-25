@@ -1,28 +1,25 @@
 const {
   default: makeWASocket,
   useMultiFileAuthState,
-  fetchLatestBaileysVersion,
   Browsers,
   DisconnectReason
 } = require("@whiskeysockets/baileys");
-const { MongoClient } = require("mongodb");
 const pino = require("pino");
 const express = require("express");
 const fs = require("fs");
-const path = require("path");
 
 const app = express();
 app.use(express.json());
 const port = process.env.PORT || 10000;
 
 let sock = null;
-let aktifCollection = null;
-let baglantiDurumu = "BEKLİYOR"; // BAĞLI, BAĞLANIYOR, KAPALI
-let calismaDurumu = "DURDURULDU"; // ÇALIŞIYOR, DURDURULDU
+let baglantiDurumu = "BAŞLATILIYOR";
+let calismaDurumu = "DURDURULDU";
 let pairingCodeStr = "";
 let mesajDongusu = null;
 let mesajSayaci = 0;
 let grupListesi = [];
+let sonHata = "";
 
 let botAyarlari = {
   etiket: "",
@@ -31,93 +28,56 @@ let botAyarlari = {
   mesajlar: ""
 };
 
-async function oturumuYukle(collection) {
-  if (!fs.existsSync("auth_info")) fs.mkdirSync("auth_info");
-  const kayitlar = await collection.find({}).toArray();
-  for (const kayit of kayitlar) {
-    if (!kayit._id.endsWith(".tmp")) {
-      fs.writeFileSync(path.join("auth_info", kayit._id), kayit.data);
-    }
-  }
-}
-
-async function oturumuKaydet(collection) {
-  if (!fs.existsSync("auth_info") || !collection) return;
-  const dosyalar = fs.readdirSync("auth_info");
-  for (const dosya of dosyalar) {
-    if (dosya.endsWith(".tmp")) continue;
-    const dosyaYolu = path.join("auth_info", dosya);
-    try {
-      if (fs.existsSync(dosyaYolu)) {
-        const icerik = fs.readFileSync(dosyaYolu, "utf8");
-        await collection.updateOne(
-          { _id: dosya },
-          { $set: { data: icerik } },
-          { upsert: true }
-        );
-      }
-    } catch (err) {}
-  }
-}
-
 async function botuBaslat() {
-  if (!process.env.MONGO_URI) {
-    console.error("MONGO_URI eksik!");
-    return;
-  }
+  try {
+    baglantiDurumu = "HAZIRLANIYOR";
+    if (!fs.existsSync("auth_info")) fs.mkdirSync("auth_info");
 
-  baglantiDurumu = "BAĞLANIYOR";
-  const client = new MongoClient(process.env.MONGO_URI);
-  await client.connect();
-  const collection = client.db("whatsapp_bot").collection("session");
-  aktifCollection = collection;
+    const { state, saveCreds } = await useMultiFileAuthState("auth_info");
 
-  await oturumuYukle(collection);
+    sock = makeWASocket({
+      logger: pino({ level: "silent" }),
+      printQRInTerminal: false,
+      auth: state,
+      browser: Browsers.ubuntu("Chrome"),
+      syncFullHistory: false
+    });
 
-  const { state, saveCreds } = await useMultiFileAuthState("auth_info");
-  const { version } = await fetchLatestBaileysVersion();
+    baglantiDurumu = "KOD BEKLİYOR";
+    sonHata = "";
 
-  sock = makeWASocket({
-    version,
-    logger: pino({ level: "silent" }),
-    printQRInTerminal: false,
-    auth: state,
-    browser: Browsers.ubuntu("Chrome"),
-    syncFullHistory: false
-  });
+    sock.ev.on("creds.update", saveCreds);
 
-  sock.ev.on("creds.update", async () => {
-    await saveCreds();
-    await oturumuKaydet(collection);
-  });
+    sock.ev.on("connection.update", async (update) => {
+      const { connection, lastDisconnect } = update;
 
-  sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect } = update;
-
-    if (connection === "open") {
-      baglantiDurumu = "BAĞLI";
-      pairingCodeStr = "";
-      await oturumuKaydet(collection);
-      console.log("WhatsApp Bağlandı!");
-    }
-
-    if (connection === "close") {
-      baglantiDurumu = "KAPALI";
-      if (mesajDongusu) clearInterval(mesajDongusu);
-      calismaDurumu = "DURDURULDU";
-
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const tekrarBaglan = statusCode !== DisconnectReason.loggedOut;
-
-      if (!tekrarBaglan || statusCode === 401 || statusCode === 405) {
-        fs.rmSync("auth_info", { recursive: true, force: true });
-        await collection.deleteMany({});
+      if (connection === "open") {
+        baglantiDurumu = "BAĞLI";
+        pairingCodeStr = "";
+        sonHata = "";
+        console.log("WhatsApp Bağlandı!");
       }
 
-      await client.close().catch(() => {});
-      setTimeout(botuBaslat, 5000);
-    }
-  });
+      if (connection === "close") {
+        baglantiDurumu = "KAPALI";
+        if (mesajDongusu) clearInterval(mesajDongusu);
+        calismaDurumu = "DURDURULDU";
+
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const tekrarBaglan = statusCode !== DisconnectReason.loggedOut;
+
+        if (!tekrarBaglan || statusCode === 401 || statusCode === 405) {
+          fs.rmSync("auth_info", { recursive: true, force: true });
+        }
+
+        setTimeout(botuBaslat, 3000);
+      }
+    });
+  } catch (err) {
+    baglantiDurumu = "HATA";
+    sonHata = err.message;
+    console.error("Başlatma hatası:", err);
+  }
 }
 
 // --- API UÇLARI ---
@@ -129,7 +89,7 @@ app.get("/api/durum", (req, res) => {
     pairingCodeStr,
     mesajSayaci,
     grupListesi,
-    botAyarlari
+    sonHata
   });
 });
 
@@ -137,9 +97,11 @@ app.post("/api/kod-al", async (req, res) => {
   try {
     const numara = (req.body.numara || "").replace(/\D/g, "");
     if (!numara || numara.length < 10) {
-      return res.status(400).json({ hata: "Geçerli bir numara girin (905xxxxxxxxx)" });
+      return res.status(400).json({ hata: "Geçerli bir numara girin (Örn: 905xxxxxxxxx veya ülke koduyla)" });
     }
-    if (!sock) return res.status(400).json({ hata: "Soket henüz hazır değil, bekleyin." });
+    if (!sock) {
+      return res.status(400).json({ hata: "Soket hazır değil. Hata: " + (sonHata || "Bekleniyor...") });
+    }
     if (sock.authState.creds.registered) {
       return res.status(400).json({ hata: "Zaten bağlı bir oturum var. Önce Sil butonuna basın." });
     }
@@ -231,18 +193,17 @@ app.post("/api/sil", async (req, res) => {
       try { sock.end(undefined); } catch (e) {}
     }
     fs.rmSync("auth_info", { recursive: true, force: true });
-    if (aktifCollection) await aktifCollection.deleteMany({});
     pairingCodeStr = "";
     grupListesi = [];
     mesajSayaci = 0;
-    setTimeout(botuBaslat, 2000);
+    setTimeout(botuBaslat, 1500);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ hata: err.message });
   }
 });
 
-// --- ARAYÜZ (HTML / CSS / JS) ---
+// --- ARAYÜZ ---
 app.get("/", (req, res) => {
   res.send(`
 <!DOCTYPE html>
@@ -293,6 +254,10 @@ app.get("/", (req, res) => {
       border-radius: 10px; text-align: center; font-size: 22px; font-weight: bold;
       letter-spacing: 3px; color: #00e676; display: none;
     }
+    .hata-kutu {
+      margin-top: 10px; padding: 10px; background: #2e1519; border: 1px solid #ff1744;
+      border-radius: 8px; font-size: 12px; color: #ff8a80; display: none;
+    }
     .grup-listesi {
       margin-top: 12px; background: #120c0f; border: 1px solid #2d1620;
       border-radius: 12px; padding: 10px; max-height: 220px; overflow-y: auto; display: none;
@@ -316,7 +281,7 @@ app.get("/", (req, res) => {
     <div class="header">
       <div class="title">WHATSAPP</div>
       <span id="durumCalisma" class="badge red">DURDURULDU</span>
-      <span id="durumBaglanti" class="badge red">BAĞLI DEĞİL</span>
+      <span id="durumBaglanti" class="badge red">BAŞLATILIYOR</span>
     </div>
 
     <div class="btn-row">
@@ -328,6 +293,8 @@ app.get("/", (req, res) => {
       <button class="btn-dark" onclick="durdur()">⛔ Durdur</button>
       <button class="btn-dark" onclick="sil()">Sil</button>
     </div>
+
+    <div id="hataKutusu" class="hata-kutu"></div>
 
     <label>Kod ile bağlan: 905xxxxxxxxxx</label>
     <input type="text" id="telefonInput" placeholder="905551112233">
@@ -366,6 +333,14 @@ app.get("/", (req, res) => {
         bBaglanti.className = 'badge ' + (data.baglantiDurumu === 'BAĞLI' ? 'green' : 'red');
 
         document.getElementById('sayacText').textContent = data.mesajSayaci;
+
+        const hataKutusu = document.getElementById('hataKutusu');
+        if (data.sonHata) {
+          hataKutusu.style.display = 'block';
+          hataKutusu.textContent = 'Hata: ' + data.sonHata;
+        } else {
+          hataKutusu.style.display = 'none';
+        }
 
         const kodKutusu = document.getElementById('kodKutusu');
         if (data.pairingCodeStr) {
@@ -445,7 +420,7 @@ app.get("/", (req, res) => {
       durumGuncelle();
     }
 
-    setInterval(durumGuncelle, 3000);
+    setInterval(durumGuncelle, 2000);
     durumGuncelle();
   </script>
 </body>
