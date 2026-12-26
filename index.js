@@ -22,6 +22,8 @@ let sock = null;
 let dbClient = null;
 let sessionCol = null;
 let ayarCol = null;
+let ilkAcilisYuklendi = false;
+let kayitTimer = null;
 
 let baglantiDurumu = "BAŞLATILIYOR";
 let mesajDurumu = "DURDURULDU";
@@ -39,16 +41,14 @@ let logKayitlari = ["Sistem başlatıldı..."];
 let kayitliAyarlar = {
   hedefler: "",
   etiket: "",
-  hiz: 15,
+  hiz: 12,
   mod: "sirali",
   mesajlar: "",
   grupIsimleri: "",
-  isimHiz: 45,
+  isimHiz: 30,
   mesajAktif: false,
   isimAktif: false
 };
-
-const bekle = (ms) => new Promise((res) => setTimeout(res, ms));
 
 function logEkle(metin) {
   const saat = new Date().toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul" });
@@ -71,7 +71,7 @@ function klasorTemizle() {
 async function mongoBaglan() {
   if (dbClient) return;
   if (!process.env.MONGO_URI) {
-    logEkle("BİLGİ: MONGO_URI yok, RAM ve Tarayıcı hafızası aktif.");
+    logEkle("BİLGİ: MONGO_URI yok, yerel oturum modu aktif.");
     return;
   }
   try {
@@ -86,7 +86,7 @@ async function mongoBaglan() {
       kayitliAyarlar = { ...kayitliAyarlar, ...dbAyar.veri };
     }
   } catch (e) {
-    logEkle("MongoDB bağlantı uyarısı: " + e.message);
+    logEkle("MongoDB uyarısı: " + e.message);
   }
 }
 
@@ -101,34 +101,51 @@ async function ayarlariKaydet() {
   } catch (e) {}
 }
 
-async function oturumuYukle() {
+// Sadece sunucu ilk açıldığında MongoDB'den dosyaları çeker
+async function oturumuIlkYukle() {
   if (!fs.existsSync("auth_info")) fs.mkdirSync("auth_info", { recursive: true });
-  if (!sessionCol) return;
-  const kayitlar = await sessionCol.find({}).toArray();
-  for (const kayit of kayitlar) {
-    if (!kayit._id.endsWith(".tmp")) {
-      fs.writeFileSync(path.join("auth_info", kayit._id), kayit.data);
+  if (!sessionCol || ilkAcilisYuklendi) return;
+  ilkAcilisYuklendi = true;
+
+  try {
+    const kayitlar = await sessionCol.find({}).toArray();
+    for (const kayit of kayitlar) {
+      if (kayit._id && !kayit._id.endsWith(".tmp") && kayit.data) {
+        fs.writeFileSync(path.join("auth_info", kayit._id), kayit.data);
+      }
     }
+    if (kayitlar.length > 0) {
+      logEkle(`MongoDB'den ${kayitlar.length} oturum dosyası yüklendi.`);
+    }
+  } catch (e) {
+    logEkle("Oturum yükleme hatası: " + e.message);
   }
 }
 
-async function oturumuKaydet() {
-  if (!fs.existsSync("auth_info") || !sessionCol) return;
-  const dosyalar = fs.readdirSync("auth_info");
-  for (const dosya of dosyalar) {
-    if (dosya.endsWith(".tmp")) continue;
-    const dosyaYolu = path.join("auth_info", dosya);
-    try {
-      if (fs.existsSync(dosyaYolu)) {
-        const icerik = fs.readFileSync(dosyaYolu, "utf8");
-        await sessionCol.updateOne(
-          { _id: dosya },
-          { $set: { data: icerik } },
-          { upsert: true }
-        );
-      }
-    } catch (e) {}
-  }
+// Dosya yazma bittikten 2 saniye sonra güvenli şekilde MongoDB'ye yedekler
+function oturumuGuvenliKaydet() {
+  if (!sessionCol) return;
+  clearTimeout(kayitTimer);
+  kayitTimer = setTimeout(async () => {
+    if (!fs.existsSync("auth_info")) return;
+    const dosyalar = fs.readdirSync("auth_info");
+    for (const dosya of dosyalar) {
+      if (dosya.endsWith(".tmp")) continue;
+      const dosyaYolu = path.join("auth_info", dosya);
+      try {
+        if (fs.existsSync(dosyaYolu)) {
+          const icerik = fs.readFileSync(dosyaYolu, "utf8");
+          if (icerik && icerik.length > 2) {
+            await sessionCol.updateOne(
+              { _id: dosya },
+              { $set: { data: icerik } },
+              { upsert: true }
+            );
+          }
+        }
+      } catch (e) {}
+    }
+  }, 2000);
 }
 
 function mesajDongusunuCalistir() {
@@ -147,7 +164,7 @@ function mesajDongusunuCalistir() {
 
   if (mesajDongusu) clearInterval(mesajDongusu);
   mesajDurumu = "ÇALIŞIYOR";
-  const hiz = Math.max(8, parseInt(kayitliAyarlar.hiz) || 15);
+  const hiz = Math.max(5, parseInt(kayitliAyarlar.hiz) || 12);
 
   mesajDongusu = setInterval(async () => {
     if (baglantiDurumu !== "BAĞLI" || !sock) return;
@@ -163,12 +180,7 @@ function mesajDongusunuCalistir() {
         : secilenMesaj;
 
       for (const hedefJid of hedefListesi) {
-        // Spam filtresine takılmamak için önce "yazıyor..." durumu gönderir
-        await sock.sendPresenceUpdate("composing", hedefJid).catch(() => {});
-        await bekle(1200);
         await sock.sendMessage(hedefJid, { text: tamMesaj });
-        await sock.sendPresenceUpdate("paused", hedefJid).catch(() => {});
-        if (hedefListesi.length > 1) await bekle(1500);
       }
       mesajSayaci++;
       logEkle(`Tur #${mesajSayaci} gönderildi.`);
@@ -195,7 +207,7 @@ function isimDongusunuCalistir() {
 
   if (isimDongusu) clearInterval(isimDongusu);
   isimDurumu = "ÇALIŞIYOR";
-  const hiz = Math.max(20, parseInt(kayitliAyarlar.isimHiz) || 45);
+  const hiz = Math.max(15, parseInt(kayitliAyarlar.isimHiz) || 30);
 
   isimDongusu = setInterval(async () => {
     if (baglantiDurumu !== "BAĞLI" || !sock) return;
@@ -203,7 +215,6 @@ function isimDongusunuCalistir() {
       const yeniAd = isimHavuzu[isimSayaci % isimHavuzu.length];
       for (const grupJid of hedefGruplar) {
         await sock.groupUpdateSubject(grupJid, yeniAd);
-        if (hedefGruplar.length > 1) await bekle(2000);
       }
       isimSayaci++;
       logEkle(`Grup adı "${yeniAd}" yapıldı.`);
@@ -219,7 +230,7 @@ async function botuBaslat() {
   try {
     await mongoBaglan();
     baglantiDurumu = "HAZIRLANIYOR";
-    await oturumuYukle();
+    await oturumuIlkYukle();
 
     const { state, saveCreds } = await useMultiFileAuthState("auth_info");
     const { version } = await fetchLatestBaileysVersion();
@@ -229,12 +240,9 @@ async function botuBaslat() {
       logger: pino({ level: "fatal" }),
       printQRInTerminal: false,
       auth: state,
-      browser: Browsers.ubuntu("Chrome"),
+      browser: Browsers.macOS("Desktop"),
       syncFullHistory: false,
-      markOnlineOnConnect: false,
       keepAliveIntervalMs: 25000,
-      connectTimeoutMs: 60000,
-      defaultQueryTimeoutMs: 60000,
       getMessage: async () => undefined
     });
 
@@ -244,7 +252,7 @@ async function botuBaslat() {
       try {
         if (!fs.existsSync("auth_info")) fs.mkdirSync("auth_info", { recursive: true });
         await saveCreds();
-        await oturumuKaydet();
+        oturumuGuvenliKaydet();
       } catch (e) {}
     });
 
@@ -259,18 +267,17 @@ async function botuBaslat() {
         baglantiDurumu = "BAĞLI";
         pairingCodeStr = "";
         qrResimUrl = "";
-        await oturumuKaydet();
-        logEkle("WhatsApp bağlandı (Korumalı Mod)!");
+        oturumuGuvenliKaydet();
+        logEkle("WhatsApp bağlandı!");
 
-        // Bağlantı oturduktan 3 saniye sonra aktif döngüleri başlat
         setTimeout(() => {
           if (kayitliAyarlar.mesajAktif) {
-            if (mesajDongusunuCalistir()) logEkle("Mesaj döngüsü devam ediyor.");
+            if (mesajDongusunuCalistir()) logEkle("Mesaj döngüsü aktif.");
           }
           if (kayitliAyarlar.isimAktif) {
-            if (isimDongusunuCalistir()) logEkle("İsim döngüsü devam ediyor.");
+            if (isimDongusunuCalistir()) logEkle("İsim döngüsü aktif.");
           }
-        }, 3000);
+        }, 2000);
       }
 
       if (connection === "close") {
@@ -281,24 +288,23 @@ async function botuBaslat() {
         isimDurumu = "DURDURULDU";
 
         const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const cikisYapildi = statusCode === DisconnectReason.loggedOut || statusCode === 401;
-        logEkle(`Bağlantı koptu (Kod: ${statusCode || "?"}), tekrar bağlanılıyor...`);
+        const cikisYapildi = statusCode === DisconnectReason.loggedOut;
+        logEkle(`Bağlantı yenileniyor (Kod: ${statusCode || "?"})...`);
 
-        // Sadece gerçekten hesaptan çıkış yapıldıysa (401) oturumu sil
         if (cikisYapildi) {
-          logEkle("WhatsApp oturumu sonlandırdı (401). Yeni QR okutun.");
+          logEkle("Hesaptan çıkış yapıldı. Yeni QR okutun.");
           klasorTemizle();
           if (sessionCol) await sessionCol.deleteMany({});
           pairingCodeStr = "";
           qrResimUrl = "";
         }
 
-        setTimeout(botuBaslat, 5000);
+        setTimeout(botuBaslat, 3000);
       }
     });
   } catch (err) {
     baglantiDurumu = "HATA";
-    logEkle("Başlatma hatası: " + err.message);
+    logEkle("Hata: " + err.message);
     setTimeout(botuBaslat, 5000);
   }
 }
@@ -382,7 +388,7 @@ app.post("/api/mesaj-baslat", async (req, res) => {
   }
 
   kayitliAyarlar.etiket = (req.body.etiket || "").trim();
-  kayitliAyarlar.hiz = Math.max(8, parseInt(req.body.hiz) || 15);
+  kayitliAyarlar.hiz = Math.max(5, parseInt(req.body.hiz) || 12);
   kayitliAyarlar.mod = req.body.mod || "sirali";
   kayitliAyarlar.hedefler = (req.body.hedefler || "").trim();
   kayitliAyarlar.mesajlar = (req.body.mesajlar || "").trim();
@@ -414,7 +420,7 @@ app.post("/api/isim-baslat", async (req, res) => {
 
   kayitliAyarlar.hedefler = (req.body.hedefler || "").trim();
   kayitliAyarlar.grupIsimleri = (req.body.grupIsimleri || "").trim();
-  kayitliAyarlar.isimHiz = Math.max(20, parseInt(req.body.isimHiz) || 45);
+  kayitliAyarlar.isimHiz = Math.max(15, parseInt(req.body.isimHiz) || 30);
   kayitliAyarlar.isimAktif = true;
 
   if (!isimDongusunuCalistir()) {
@@ -610,7 +616,7 @@ app.get("/", (req, res) => {
         </div>
         <div class="col">
           <label>Hız (Saniye)</label>
-          <input type="number" id="hizInput" oninput="anlikKaydet()" value="15" min="8">
+          <input type="number" id="hizInput" oninput="anlikKaydet()" value="12" min="5">
         </div>
         <div class="col">
           <label>Gönderim Modu</label>
@@ -640,7 +646,7 @@ app.get("/", (req, res) => {
         </div>
         <div class="col">
           <label>Süre (Sn)</label>
-          <input type="number" id="isimHizInput" oninput="anlikKaydet()" value="45" min="20">
+          <input type="number" id="isimHizInput" oninput="anlikKaydet()" value="30" min="15">
         </div>
       </div>
       <div class="row" style="margin-bottom: 0;">
@@ -705,11 +711,11 @@ app.get("/", (req, res) => {
           const yerel = JSON.parse(localStorage.getItem('wa_sorunsuz_ayar') || '{}');
           document.getElementById('hedefInput').value = d.kayitliAyarlar.hedefler || yerel.hedefler || '';
           document.getElementById('etiketInput').value = d.kayitliAyarlar.etiket || yerel.etiket || '';
-          document.getElementById('hizInput').value = d.kayitliAyarlar.hiz || yerel.hiz || 15;
+          document.getElementById('hizInput').value = d.kayitliAyarlar.hiz || yerel.hiz || 12;
           document.getElementById('modInput').value = d.kayitliAyarlar.mod || yerel.mod || 'sirali';
           document.getElementById('mesajInput').value = d.kayitliAyarlar.mesajlar || yerel.mesajlar || '';
           document.getElementById('isimInput').value = d.kayitliAyarlar.grupIsimleri || yerel.grupIsimleri || '';
-          document.getElementById('isimHizInput').value = d.kayitliAyarlar.isimHiz || yerel.isimHiz || 45;
+          document.getElementById('isimHizInput').value = d.kayitliAyarlar.isimHiz || yerel.isimHiz || 30;
         }
 
         const bBag = document.getElementById('bBaglanti');
