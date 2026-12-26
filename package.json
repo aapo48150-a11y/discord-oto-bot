@@ -1,15 +1,19 @@
 {
-  "name": "whatsapp-bot-panel",
+  "name": "whatsapp-grup-botu",
   "version": "1.0.0",
+  "description": "Kesintisiz WhatsApp otomatik grup mesaj botu",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.16",
+    "@whiskeysockets/baileys": "latest",
     "express": "^4.18.2",
     "mongodb": "^6.5.0",
     "pino": "^8.19.0",
     "qrcode": "^1.5.3"
+  },
+  "engines": {
+    "node": ">=18.0.0"
   }
 }
