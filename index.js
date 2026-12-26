@@ -5,17 +5,24 @@ const {
   Browsers,
   DisconnectReason
 } = require("@whiskeysockets/baileys");
+const { MongoClient } = require("mongodb");
 const pino = require("pino");
 const express = require("express");
 const QRCode = require("qrcode");
 const fs = require("fs");
 const path = require("path");
+const http = require("http");
+const https = require("https");
 
 const app = express();
 app.use(express.json());
 const port = process.env.PORT || 10000;
 
 let sock = null;
+let dbClient = null;
+let sessionCol = null;
+let ayarCol = null;
+
 let baglantiDurumu = "BAŞLATILIYOR";
 let mesajDurumu = "DURDURULDU";
 let isimDurumu = "DURDURULDU";
@@ -28,6 +35,18 @@ let mesajSayaci = 0;
 let isimSayaci = 0;
 let grupListesi = [];
 let logKayitlari = ["Sistem başlatıldı..."];
+
+let kayitliAyarlar = {
+  hedefler: "",
+  etiket: "",
+  hiz: 12,
+  mod: "sirali",
+  mesajlar: "",
+  grupIsimleri: "",
+  isimHiz: 30,
+  mesajAktif: false,
+  isimAktif: false
+};
 
 function logEkle(metin) {
   const saat = new Date().toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul" });
@@ -47,30 +66,177 @@ function klasorTemizle() {
   }
 }
 
+async function mongoBaglan() {
+  if (dbClient) return;
+  if (!process.env.MONGO_URI) {
+    logEkle("BİLGİ: MONGO_URI yok, RAM ve Tarayıcı hafızası aktif.");
+    return;
+  }
+  try {
+    dbClient = new MongoClient(process.env.MONGO_URI);
+    await dbClient.connect();
+    const db = dbClient.db("sorunsuz_wa");
+    sessionCol = db.collection("session");
+    ayarCol = db.collection("ayarlar");
+
+    const dbAyar = await ayarCol.findOne({ _id: "genel" });
+    if (dbAyar && dbAyar.veri) {
+      kayitliAyarlar = { ...kayitliAyarlar, ...dbAyar.veri };
+    }
+  } catch (e) {
+    logEkle("MongoDB bağlantı uyarısı: " + e.message);
+  }
+}
+
+async function ayarlariKaydet() {
+  if (!ayarCol) return;
+  try {
+    await ayarCol.updateOne(
+      { _id: "genel" },
+      { $set: { veri: kayitliAyarlar } },
+      { upsert: true }
+    );
+  } catch (e) {}
+}
+
+async function oturumuYukle() {
+  if (!fs.existsSync("auth_info")) fs.mkdirSync("auth_info", { recursive: true });
+  if (!sessionCol) return;
+  const kayitlar = await sessionCol.find({}).toArray();
+  for (const kayit of kayitlar) {
+    if (!kayit._id.endsWith(".tmp")) {
+      fs.writeFileSync(path.join("auth_info", kayit._id), kayit.data);
+    }
+  }
+}
+
+async function oturumuKaydet() {
+  if (!fs.existsSync("auth_info") || !sessionCol) return;
+  const dosyalar = fs.readdirSync("auth_info");
+  for (const dosya of dosyalar) {
+    if (dosya.endsWith(".tmp")) continue;
+    const dosyaYolu = path.join("auth_info", dosya);
+    try {
+      if (fs.existsSync(dosyaYolu)) {
+        const icerik = fs.readFileSync(dosyaYolu, "utf8");
+        await sessionCol.updateOne(
+          { _id: dosya },
+          { $set: { data: icerik } },
+          { upsert: true }
+        );
+      }
+    } catch (e) {}
+  }
+}
+
+function mesajDongusunuCalistir() {
+  const hedefListesi = kayitliAyarlar.hedefler
+    .split(",")
+    .map((h) => h.trim())
+    .filter(Boolean)
+    .map((h) => (h.includes("@") ? h : `${h.replace(/\D/g, "")}@s.whatsapp.net`));
+
+  const mesajHavuzu = kayitliAyarlar.mesajlar
+    .split(/\n/)
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  if (hedefListesi.length === 0 || mesajHavuzu.length === 0) return false;
+
+  if (mesajDongusu) clearInterval(mesajDongusu);
+  mesajDurumu = "ÇALIŞIYOR";
+  const hiz = Math.max(5, parseInt(kayitliAyarlar.hiz) || 12);
+
+  mesajDongusu = setInterval(async () => {
+    if (baglantiDurumu !== "BAĞLI" || !sock) return;
+    try {
+      const index =
+        kayitliAyarlar.mod === "rastgele"
+          ? Math.floor(Math.random() * mesajHavuzu.length)
+          : mesajSayaci % mesajHavuzu.length;
+
+      const secilenMesaj = mesajHavuzu[index];
+      const tamMesaj = kayitliAyarlar.etiket
+        ? `${kayitliAyarlar.etiket} ${secilenMesaj}`
+        : secilenMesaj;
+
+      for (const hedefJid of hedefListesi) {
+        await sock.sendMessage(hedefJid, { text: tamMesaj });
+      }
+      mesajSayaci++;
+      logEkle(`Tur #${mesajSayaci} gönderildi.`);
+    } catch (e) {
+      logEkle("Gönderim uyarısı: " + e.message);
+    }
+  }, hiz * 1000);
+
+  return true;
+}
+
+function isimDongusunuCalistir() {
+  const hedefGruplar = kayitliAyarlar.hedefler
+    .split(",")
+    .map((h) => h.trim())
+    .filter((h) => h.endsWith("@g.us"));
+
+  const isimHavuzu = kayitliAyarlar.grupIsimleri
+    .split(/\n/)
+    .map((i) => i.trim())
+    .filter(Boolean);
+
+  if (hedefGruplar.length === 0 || isimHavuzu.length === 0) return false;
+
+  if (isimDongusu) clearInterval(isimDongusu);
+  isimDurumu = "ÇALIŞIYOR";
+  const hiz = Math.max(15, parseInt(kayitliAyarlar.isimHiz) || 30);
+
+  isimDongusu = setInterval(async () => {
+    if (baglantiDurumu !== "BAĞLI" || !sock) return;
+    try {
+      const yeniAd = isimHavuzu[isimSayaci % isimHavuzu.length];
+      for (const grupJid of hedefGruplar) {
+        await sock.groupUpdateSubject(grupJid, yeniAd);
+      }
+      isimSayaci++;
+      logEkle(`Grup adı "${yeniAd}" yapıldı.`);
+    } catch (e) {
+      logEkle("İsim hatası: " + e.message);
+    }
+  }, hiz * 1000);
+
+  return true;
+}
+
 async function botuBaslat() {
   try {
+    await mongoBaglan();
     baglantiDurumu = "HAZIRLANIYOR";
-    if (!fs.existsSync("auth_info")) fs.mkdirSync("auth_info", { recursive: true });
+    await oturumuYukle();
 
     const { state, saveCreds } = await useMultiFileAuthState("auth_info");
     const { version } = await fetchLatestBaileysVersion();
 
     sock = makeWASocket({
       version,
-      logger: pino({ level: "silent" }),
+      logger: pino({ level: "fatal" }),
       printQRInTerminal: false,
       auth: state,
       browser: Browsers.macOS("Desktop"),
-      syncFullHistory: false
+      syncFullHistory: false,
+      markOnlineOnConnect: true,
+      keepAliveIntervalMs: 20000,
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      getMessage: async () => undefined
     });
 
     baglantiDurumu = "QR / KOD BEKLİYOR";
-    logEkle("WhatsApp soketi hazır, bağlantı bekleniyor.");
 
     sock.ev.on("creds.update", async () => {
       try {
         if (!fs.existsSync("auth_info")) fs.mkdirSync("auth_info", { recursive: true });
         await saveCreds();
+        await oturumuKaydet();
       } catch (e) {}
     });
 
@@ -85,7 +251,15 @@ async function botuBaslat() {
         baglantiDurumu = "BAĞLI";
         pairingCodeStr = "";
         qrResimUrl = "";
-        logEkle("WhatsApp bağlantısı başarıyla kuruldu!");
+        await oturumuKaydet();
+        logEkle("WhatsApp bağlandı (7/24 Aktif Mod)!");
+
+        if (kayitliAyarlar.mesajAktif) {
+          if (mesajDongusunuCalistir()) logEkle("Mesaj döngüsü otomatik devam ettirildi.");
+        }
+        if (kayitliAyarlar.isimAktif) {
+          if (isimDongusunuCalistir()) logEkle("İsim döngüsü otomatik devam ettirildi.");
+        }
       }
 
       if (connection === "close") {
@@ -97,10 +271,11 @@ async function botuBaslat() {
 
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const tekrarBaglan = statusCode !== DisconnectReason.loggedOut;
-        logEkle(`Bağlantı kesildi (Kod: ${statusCode || "?"})`);
+        logEkle(`Bağlantı koptu (Kod: ${statusCode || "?"}), yeniden bağlanılıyor...`);
 
         if (!tekrarBaglan || statusCode === 401 || statusCode === 405) {
           klasorTemizle();
+          if (sessionCol) await sessionCol.deleteMany({});
           pairingCodeStr = "";
           qrResimUrl = "";
         }
@@ -111,10 +286,15 @@ async function botuBaslat() {
   } catch (err) {
     baglantiDurumu = "HATA";
     logEkle("Başlatma hatası: " + err.message);
+    setTimeout(botuBaslat, 5000);
   }
 }
 
 // --- API UÇLARI ---
+
+app.get("/ping", (req, res) => {
+  res.status(200).send("OK");
+});
 
 app.get("/api/durum", (req, res) => {
   res.json({
@@ -125,8 +305,25 @@ app.get("/api/durum", (req, res) => {
     qrResimUrl,
     mesajSayaci,
     isimSayaci,
-    logKayitlari
+    logKayitlari,
+    kayitliAyarlar
   });
+});
+
+// Yazı yazıldıkça arka plana taslak olarak kaydeder
+app.post("/api/taslak-kaydet", async (req, res) => {
+  kayitliAyarlar = {
+    ...kayitliAyarlar,
+    hedefler: req.body.hedefler ?? kayitliAyarlar.hedefler,
+    etiket: req.body.etiket ?? kayitliAyarlar.etiket,
+    hiz: req.body.hiz ?? kayitliAyarlar.hiz,
+    mod: req.body.mod ?? kayitliAyarlar.mod,
+    mesajlar: req.body.mesajlar ?? kayitliAyarlar.mesajlar,
+    grupIsimleri: req.body.grupIsimleri ?? kayitliAyarlar.grupIsimleri,
+    isimHiz: req.body.isimHiz ?? kayitliAyarlar.isimHiz
+  };
+  await ayarlariKaydet();
+  res.json({ ok: true });
 });
 
 app.post("/api/kod-al", async (req, res) => {
@@ -167,112 +364,62 @@ app.post("/api/gruplari-cek", async (req, res) => {
   }
 });
 
-app.post("/api/mesaj-baslat", (req, res) => {
+app.post("/api/mesaj-baslat", async (req, res) => {
   if (baglantiDurumu !== "BAĞLI" || !sock) {
     return res.status(400).json({ hata: "WhatsApp bağlı değil!" });
   }
 
-  const etiket = (req.body.etiket || "").trim();
-  const hiz = Math.max(3, parseInt(req.body.hiz) || 10);
-  const mod = req.body.mod || "sirali";
-  const hedefler = (req.body.hedefler || "").trim();
-  const mesajlar = (req.body.mesajlar || "").trim();
+  kayitliAyarlar.etiket = (req.body.etiket || "").trim();
+  kayitliAyarlar.hiz = Math.max(5, parseInt(req.body.hiz) || 12);
+  kayitliAyarlar.mod = req.body.mod || "sirali";
+  kayitliAyarlar.hedefler = (req.body.hedefler || "").trim();
+  kayitliAyarlar.mesajlar = (req.body.mesajlar || "").trim();
+  kayitliAyarlar.mesajAktif = true;
 
-  const hedefListesi = hedefler
-    .split(",")
-    .map((h) => h.trim())
-    .filter(Boolean)
-    .map((h) => (h.includes("@") ? h : `${h.replace(/\D/g, "")}@s.whatsapp.net`));
-
-  const mesajHavuzu = mesajlar
-    .split(/\n/)
-    .map((m) => m.trim())
-    .filter(Boolean);
-
-  if (hedefListesi.length === 0 || mesajHavuzu.length === 0) {
+  if (!mesajDongusunuCalistir()) {
+    kayitliAyarlar.mesajAktif = false;
     return res.status(400).json({ hata: "Hedef ve mesaj alanı boş bırakılamaz!" });
   }
 
-  if (mesajDongusu) clearInterval(mesajDongusu);
-  mesajDurumu = "ÇALIŞIYOR";
-  logEkle(`Mesaj botu başlatıldı (${hiz}sn / ${mod === "rastgele" ? "Rastgele" : "Sıralı"}).`);
-
-  mesajDongusu = setInterval(async () => {
-    try {
-      const index =
-        mod === "rastgele"
-          ? Math.floor(Math.random() * mesajHavuzu.length)
-          : mesajSayaci % mesajHavuzu.length;
-
-      const secilenMesaj = mesajHavuzu[index];
-      const tamMesaj = etiket ? `${etiket} ${secilenMesaj}` : secilenMesaj;
-
-      for (const hedefJid of hedefListesi) {
-        await sock.sendMessage(hedefJid, { text: tamMesaj });
-      }
-      mesajSayaci++;
-      logEkle(`Tur #${mesajSayaci} gönderildi (${hedefListesi.length} hedef).`);
-    } catch (e) {
-      logEkle("Mesaj hatası: " + e.message);
-    }
-  }, hiz * 1000);
-
+  await ayarlariKaydet();
+  logEkle(`Mesaj botu başlatıldı (${kayitliAyarlar.hiz}sn).`);
   res.json({ ok: true });
 });
 
-app.post("/api/mesaj-durdur", (req, res) => {
+app.post("/api/mesaj-durdur", async (req, res) => {
   if (mesajDongusu) clearInterval(mesajDongusu);
   mesajDurumu = "DURDURULDU";
+  kayitliAyarlar.mesajAktif = false;
+  await ayarlariKaydet();
   logEkle("Mesaj gönderimi durduruldu.");
   res.json({ ok: true });
 });
 
-app.post("/api/isim-baslat", (req, res) => {
+app.post("/api/isim-baslat", async (req, res) => {
   if (baglantiDurumu !== "BAĞLI" || !sock) {
     return res.status(400).json({ hata: "WhatsApp bağlı değil!" });
   }
 
-  const hiz = Math.max(15, parseInt(req.body.isimHiz) || 30);
-  const hedefler = (req.body.hedefler || "").trim();
-  const isimler = (req.body.grupIsimleri || "").trim();
+  kayitliAyarlar.hedefler = (req.body.hedefler || "").trim();
+  kayitliAyarlar.grupIsimleri = (req.body.grupIsimleri || "").trim();
+  kayitliAyarlar.isimHiz = Math.max(15, parseInt(req.body.isimHiz) || 30);
+  kayitliAyarlar.isimAktif = true;
 
-  const hedefGruplar = hedefler
-    .split(",")
-    .map((h) => h.trim())
-    .filter((h) => h.endsWith("@g.us"));
-
-  const isimHavuzu = isimler
-    .split(/\n/)
-    .map((i) => i.trim())
-    .filter(Boolean);
-
-  if (hedefGruplar.length === 0 || isimHavuzu.length === 0) {
+  if (!isimDongusunuCalistir()) {
+    kayitliAyarlar.isimAktif = false;
     return res.status(400).json({ hata: "En az bir @g.us grup ID'si ve grup ismi girin!" });
   }
 
-  if (isimDongusu) clearInterval(isimDongusu);
-  isimDurumu = "ÇALIŞIYOR";
-  logEkle(`Grup adı değiştirici başlatıldı (${hiz}sn).`);
-
-  isimDongusu = setInterval(async () => {
-    try {
-      const yeniAd = isimHavuzu[isimSayaci % isimHavuzu.length];
-      for (const grupJid of hedefGruplar) {
-        await sock.groupUpdateSubject(grupJid, yeniAd);
-      }
-      isimSayaci++;
-      logEkle(`Grup adı "${yeniAd}" yapıldı.`);
-    } catch (e) {
-      logEkle("İsim değiştirme hatası (Yetki/Limit): " + e.message);
-    }
-  }, hiz * 1000);
-
+  await ayarlariKaydet();
+  logEkle(`Grup adı değiştirici başlatıldı (${kayitliAyarlar.isimHiz}sn).`);
   res.json({ ok: true });
 });
 
-app.post("/api/isim-durdur", (req, res) => {
+app.post("/api/isim-durdur", async (req, res) => {
   if (isimDongusu) clearInterval(isimDongusu);
   isimDurumu = "DURDURULDU";
+  kayitliAyarlar.isimAktif = false;
+  await ayarlariKaydet();
   logEkle("Grup adı değiştirici durduruldu.");
   res.json({ ok: true });
 });
@@ -283,10 +430,15 @@ app.post("/api/sil", async (req, res) => {
     if (isimDongusu) clearInterval(isimDongusu);
     mesajDurumu = "DURDURULDU";
     isimDurumu = "DURDURULDU";
+    kayitliAyarlar.mesajAktif = false;
+    kayitliAyarlar.isimAktif = false;
+    await ayarlariKaydet();
+
     if (sock) {
       try { sock.end(undefined); } catch (e) {}
     }
     klasorTemizle();
+    if (sessionCol) await sessionCol.deleteMany({});
     pairingCodeStr = "";
     qrResimUrl = "";
     grupListesi = [];
@@ -300,7 +452,7 @@ app.post("/api/sil", async (req, res) => {
   }
 });
 
-// --- YENİ TASARIM ARAYÜZ ---
+// --- ARAYÜZ ---
 app.get("/", (req, res) => {
   res.send(`
 <!DOCTYPE html>
@@ -415,7 +567,6 @@ app.get("/", (req, res) => {
       </div>
     </div>
 
-    <!-- BAĞLANTI KARTI -->
     <div id="baglantiKarti" class="card">
       <div class="card-title"><span>⚡ Cihaz Bağlantısı</span></div>
       <div id="qrBox" class="qr-box"><img id="qrImg" src="" /></div>
@@ -426,17 +577,15 @@ app.get("/", (req, res) => {
       <div id="codeBox" class="code-box"></div>
     </div>
 
-    <!-- HEDEF & GRUP SEÇİMİ -->
     <div class="card">
       <div class="card-title">
         <span>🎯 Hedef Gruplar / Kişiler</span>
         <button class="btn-violet" style="padding: 5px 10px; font-size: 11px; flex: 0;" onclick="gruplariCek()">Grupları Çek</button>
       </div>
-      <input type="text" id="hedefInput" placeholder="120363...@g.us (virgülle ayırın)">
+      <input type="text" id="hedefInput" oninput="anlikKaydet()" placeholder="120363...@g.us (virgülle ayırın)">
       <div id="grupList" class="grup-list"></div>
     </div>
 
-    <!-- MESAJ OTOMASYONU -->
     <div class="card">
       <div class="card-title">
         <span>💬 Otomatik Mesaj</span>
@@ -445,29 +594,28 @@ app.get("/", (req, res) => {
       <div class="row">
         <div class="col">
           <label>Etiket (Opsiyonel)</label>
-          <input type="text" id="etiketInput" placeholder="Örn: duyuru">
+          <input type="text" id="etiketInput" oninput="anlikKaydet()" placeholder="Örn: duyuru">
         </div>
         <div class="col">
           <label>Hız (Saniye)</label>
-          <input type="number" id="hizInput" value="10" min="3">
+          <input type="number" id="hizInput" oninput="anlikKaydet()" value="12" min="5">
         </div>
         <div class="col">
           <label>Gönderim Modu</label>
-          <select id="modInput">
+          <select id="modInput" onchange="anlikKaydet()">
             <option value="sirali">Sıralı</option>
             <option value="rastgele">Rastgele</option>
           </select>
         </div>
       </div>
       <label>Mesaj Havuzu (Her satıra bir mesaj)</label>
-      <textarea id="mesajInput" rows="3" placeholder="Mesaj 1&#10;Mesaj 2"></textarea>
+      <textarea id="mesajInput" oninput="anlikKaydet()" rows="3" placeholder="Mesaj 1&#10;Mesaj 2"></textarea>
       <div class="row" style="margin-top: 10px; margin-bottom: 0;">
         <button class="btn-cyan" onclick="mesajBaslat()">▶ Mesajı Başlat</button>
         <button class="btn-stop" onclick="mesajDurdur()">Durdur</button>
       </div>
     </div>
 
-    <!-- GRUP ADI DEĞİŞTİRİCİ -->
     <div class="card">
       <div class="card-title">
         <span>✏️ Otomatik Grup Adı</span>
@@ -476,11 +624,11 @@ app.get("/", (req, res) => {
       <div class="row">
         <div class="col" style="flex: 2;">
           <label>Grup İsimleri (Her satıra bir isim)</label>
-          <textarea id="isimInput" rows="2" placeholder="Yeni İsim 1&#10;Yeni İsim 2"></textarea>
+          <textarea id="isimInput" oninput="anlikKaydet()" rows="2" placeholder="Yeni İsim 1&#10;Yeni İsim 2"></textarea>
         </div>
         <div class="col">
           <label>Süre (Sn)</label>
-          <input type="number" id="isimHizInput" value="30" min="15">
+          <input type="number" id="isimHizInput" oninput="anlikKaydet()" value="30" min="15">
         </div>
       </div>
       <div class="row" style="margin-bottom: 0;">
@@ -489,7 +637,6 @@ app.get("/", (req, res) => {
       </div>
     </div>
 
-    <!-- CANLI LOG KONSOLU -->
     <div class="console" id="consoleBox">Sistem hazır...</div>
     <div class="stats">
       <span>Atılan Mesaj Turu: <b id="sMesaj" style="color:#00f5d4;">0</b></span>
@@ -498,10 +645,62 @@ app.get("/", (req, res) => {
   </div>
 
   <script>
+    let kutularDoldu = false;
+    let kayitZamanlayici = null;
+
+    // Sayfa açılır açılmaz önce tarayıcı hafızasından kutuları doldur
+    (function ilkAcilisYukle() {
+      try {
+        const yerel = JSON.parse(localStorage.getItem('wa_sorunsuz_ayar')) || {};
+        if (yerel.hedefler) document.getElementById('hedefInput').value = yerel.hedefler;
+        if (yerel.etiket) document.getElementById('etiketInput').value = yerel.etiket;
+        if (yerel.hiz) document.getElementById('hizInput').value = yerel.hiz;
+        if (yerel.mod) document.getElementById('modInput').value = yerel.mod;
+        if (yerel.mesajlar) document.getElementById('mesajInput').value = yerel.mesajlar;
+        if (yerel.grupIsimleri) document.getElementById('isimInput').value = yerel.grupIsimleri;
+        if (yerel.isimHiz) document.getElementById('isimHizInput').value = yerel.isimHiz;
+      } catch (e) {}
+    })();
+
+    function anlikKaydet() {
+      const veri = {
+        hedefler: document.getElementById('hedefInput').value,
+        etiket: document.getElementById('etiketInput').value,
+        hiz: document.getElementById('hizInput').value,
+        mod: document.getElementById('modInput').value,
+        mesajlar: document.getElementById('mesajInput').value,
+        grupIsimleri: document.getElementById('isimInput').value,
+        isimHiz: document.getElementById('isimHizInput').value
+      };
+      localStorage.setItem('wa_sorunsuz_ayar', JSON.stringify(veri));
+
+      // Sunucuya da kaydet (1 saniye gecikmeli)
+      clearTimeout(kayitZamanlayici);
+      kayitZamanlayici = setTimeout(() => {
+        fetch('/api/taslak-kaydet', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(veri)
+        }).catch(() => {});
+      }, 1000);
+    }
+
     async function guncelle() {
       try {
         const res = await fetch('/api/durum');
         const d = await res.json();
+
+        if (d.kayitliAyarlar && !kutularDoldu) {
+          kutularDoldu = true;
+          const yerel = JSON.parse(localStorage.getItem('wa_sorunsuz_ayar') || '{}');
+          document.getElementById('hedefInput').value = d.kayitliAyarlar.hedefler || yerel.hedefler || '';
+          document.getElementById('etiketInput').value = d.kayitliAyarlar.etiket || yerel.etiket || '';
+          document.getElementById('hizInput').value = d.kayitliAyarlar.hiz || yerel.hiz || 12;
+          document.getElementById('modInput').value = d.kayitliAyarlar.mod || yerel.mod || 'sirali';
+          document.getElementById('mesajInput').value = d.kayitliAyarlar.mesajlar || yerel.mesajlar || '';
+          document.getElementById('isimInput').value = d.kayitliAyarlar.grupIsimleri || yerel.grupIsimleri || '';
+          document.getElementById('isimHizInput').value = d.kayitliAyarlar.isimHiz || yerel.isimHiz || 30;
+        }
 
         const bBag = document.getElementById('bBaglanti');
         bBag.textContent = d.baglantiDurumu;
@@ -578,10 +777,12 @@ app.get("/", (req, res) => {
       if (!arr.includes(jid)) {
         arr.push(jid);
         inp.value = arr.join(', ');
+        anlikKaydet();
       }
     }
 
     async function mesajBaslat() {
+      anlikKaydet();
       const res = await fetch('/api/mesaj-baslat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -604,6 +805,7 @@ app.get("/", (req, res) => {
     }
 
     async function isimBaslat() {
+      anlikKaydet();
       const res = await fetch('/api/isim-baslat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -638,5 +840,16 @@ app.get("/", (req, res) => {
   `);
 });
 
-app.listen(port, () => console.log("SORUNSUZ TEAM aktif: " + port));
+app.listen(port, () => {
+  console.log("SORUNSUZ TEAM aktif: " + port);
+
+  const renderUrl = process.env.RENDER_EXTERNAL_URL;
+  if (renderUrl) {
+    setInterval(() => {
+      const mod = renderUrl.startsWith("https") ? https : http;
+      mod.get(`${renderUrl}/ping`, () => {}).on("error", () => {});
+    }, 4 * 60 * 1000);
+  }
+});
+
 botuBaslat();
