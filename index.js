@@ -39,14 +39,16 @@ let logKayitlari = ["Sistem başlatıldı..."];
 let kayitliAyarlar = {
   hedefler: "",
   etiket: "",
-  hiz: 12,
+  hiz: 15,
   mod: "sirali",
   mesajlar: "",
   grupIsimleri: "",
-  isimHiz: 30,
+  isimHiz: 45,
   mesajAktif: false,
   isimAktif: false
 };
+
+const bekle = (ms) => new Promise((res) => setTimeout(res, ms));
 
 function logEkle(metin) {
   const saat = new Date().toLocaleTimeString("tr-TR", { timeZone: "Europe/Istanbul" });
@@ -145,7 +147,7 @@ function mesajDongusunuCalistir() {
 
   if (mesajDongusu) clearInterval(mesajDongusu);
   mesajDurumu = "ÇALIŞIYOR";
-  const hiz = Math.max(5, parseInt(kayitliAyarlar.hiz) || 12);
+  const hiz = Math.max(8, parseInt(kayitliAyarlar.hiz) || 15);
 
   mesajDongusu = setInterval(async () => {
     if (baglantiDurumu !== "BAĞLI" || !sock) return;
@@ -161,7 +163,12 @@ function mesajDongusunuCalistir() {
         : secilenMesaj;
 
       for (const hedefJid of hedefListesi) {
+        // Spam filtresine takılmamak için önce "yazıyor..." durumu gönderir
+        await sock.sendPresenceUpdate("composing", hedefJid).catch(() => {});
+        await bekle(1200);
         await sock.sendMessage(hedefJid, { text: tamMesaj });
+        await sock.sendPresenceUpdate("paused", hedefJid).catch(() => {});
+        if (hedefListesi.length > 1) await bekle(1500);
       }
       mesajSayaci++;
       logEkle(`Tur #${mesajSayaci} gönderildi.`);
@@ -188,7 +195,7 @@ function isimDongusunuCalistir() {
 
   if (isimDongusu) clearInterval(isimDongusu);
   isimDurumu = "ÇALIŞIYOR";
-  const hiz = Math.max(15, parseInt(kayitliAyarlar.isimHiz) || 30);
+  const hiz = Math.max(20, parseInt(kayitliAyarlar.isimHiz) || 45);
 
   isimDongusu = setInterval(async () => {
     if (baglantiDurumu !== "BAĞLI" || !sock) return;
@@ -196,6 +203,7 @@ function isimDongusunuCalistir() {
       const yeniAd = isimHavuzu[isimSayaci % isimHavuzu.length];
       for (const grupJid of hedefGruplar) {
         await sock.groupUpdateSubject(grupJid, yeniAd);
+        if (hedefGruplar.length > 1) await bekle(2000);
       }
       isimSayaci++;
       logEkle(`Grup adı "${yeniAd}" yapıldı.`);
@@ -221,10 +229,10 @@ async function botuBaslat() {
       logger: pino({ level: "fatal" }),
       printQRInTerminal: false,
       auth: state,
-      browser: Browsers.macOS("Desktop"),
+      browser: Browsers.ubuntu("Chrome"),
       syncFullHistory: false,
-      markOnlineOnConnect: true,
-      keepAliveIntervalMs: 20000,
+      markOnlineOnConnect: false,
+      keepAliveIntervalMs: 25000,
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000,
       getMessage: async () => undefined
@@ -252,14 +260,17 @@ async function botuBaslat() {
         pairingCodeStr = "";
         qrResimUrl = "";
         await oturumuKaydet();
-        logEkle("WhatsApp bağlandı (7/24 Aktif Mod)!");
+        logEkle("WhatsApp bağlandı (Korumalı Mod)!");
 
-        if (kayitliAyarlar.mesajAktif) {
-          if (mesajDongusunuCalistir()) logEkle("Mesaj döngüsü otomatik devam ettirildi.");
-        }
-        if (kayitliAyarlar.isimAktif) {
-          if (isimDongusunuCalistir()) logEkle("İsim döngüsü otomatik devam ettirildi.");
-        }
+        // Bağlantı oturduktan 3 saniye sonra aktif döngüleri başlat
+        setTimeout(() => {
+          if (kayitliAyarlar.mesajAktif) {
+            if (mesajDongusunuCalistir()) logEkle("Mesaj döngüsü devam ediyor.");
+          }
+          if (kayitliAyarlar.isimAktif) {
+            if (isimDongusunuCalistir()) logEkle("İsim döngüsü devam ediyor.");
+          }
+        }, 3000);
       }
 
       if (connection === "close") {
@@ -270,17 +281,19 @@ async function botuBaslat() {
         isimDurumu = "DURDURULDU";
 
         const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const tekrarBaglan = statusCode !== DisconnectReason.loggedOut;
-        logEkle(`Bağlantı koptu (Kod: ${statusCode || "?"}), yeniden bağlanılıyor...`);
+        const cikisYapildi = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+        logEkle(`Bağlantı koptu (Kod: ${statusCode || "?"}), tekrar bağlanılıyor...`);
 
-        if (!tekrarBaglan || statusCode === 401 || statusCode === 405) {
+        // Sadece gerçekten hesaptan çıkış yapıldıysa (401) oturumu sil
+        if (cikisYapildi) {
+          logEkle("WhatsApp oturumu sonlandırdı (401). Yeni QR okutun.");
           klasorTemizle();
           if (sessionCol) await sessionCol.deleteMany({});
           pairingCodeStr = "";
           qrResimUrl = "";
         }
 
-        setTimeout(botuBaslat, 3000);
+        setTimeout(botuBaslat, 5000);
       }
     });
   } catch (err) {
@@ -310,7 +323,6 @@ app.get("/api/durum", (req, res) => {
   });
 });
 
-// Yazı yazıldıkça arka plana taslak olarak kaydeder
 app.post("/api/taslak-kaydet", async (req, res) => {
   kayitliAyarlar = {
     ...kayitliAyarlar,
@@ -370,7 +382,7 @@ app.post("/api/mesaj-baslat", async (req, res) => {
   }
 
   kayitliAyarlar.etiket = (req.body.etiket || "").trim();
-  kayitliAyarlar.hiz = Math.max(5, parseInt(req.body.hiz) || 12);
+  kayitliAyarlar.hiz = Math.max(8, parseInt(req.body.hiz) || 15);
   kayitliAyarlar.mod = req.body.mod || "sirali";
   kayitliAyarlar.hedefler = (req.body.hedefler || "").trim();
   kayitliAyarlar.mesajlar = (req.body.mesajlar || "").trim();
@@ -402,7 +414,7 @@ app.post("/api/isim-baslat", async (req, res) => {
 
   kayitliAyarlar.hedefler = (req.body.hedefler || "").trim();
   kayitliAyarlar.grupIsimleri = (req.body.grupIsimleri || "").trim();
-  kayitliAyarlar.isimHiz = Math.max(15, parseInt(req.body.isimHiz) || 30);
+  kayitliAyarlar.isimHiz = Math.max(20, parseInt(req.body.isimHiz) || 45);
   kayitliAyarlar.isimAktif = true;
 
   if (!isimDongusunuCalistir()) {
@@ -598,7 +610,7 @@ app.get("/", (req, res) => {
         </div>
         <div class="col">
           <label>Hız (Saniye)</label>
-          <input type="number" id="hizInput" oninput="anlikKaydet()" value="12" min="5">
+          <input type="number" id="hizInput" oninput="anlikKaydet()" value="15" min="8">
         </div>
         <div class="col">
           <label>Gönderim Modu</label>
@@ -628,7 +640,7 @@ app.get("/", (req, res) => {
         </div>
         <div class="col">
           <label>Süre (Sn)</label>
-          <input type="number" id="isimHizInput" oninput="anlikKaydet()" value="30" min="15">
+          <input type="number" id="isimHizInput" oninput="anlikKaydet()" value="45" min="20">
         </div>
       </div>
       <div class="row" style="margin-bottom: 0;">
@@ -648,7 +660,6 @@ app.get("/", (req, res) => {
     let kutularDoldu = false;
     let kayitZamanlayici = null;
 
-    // Sayfa açılır açılmaz önce tarayıcı hafızasından kutuları doldur
     (function ilkAcilisYukle() {
       try {
         const yerel = JSON.parse(localStorage.getItem('wa_sorunsuz_ayar')) || {};
@@ -674,7 +685,6 @@ app.get("/", (req, res) => {
       };
       localStorage.setItem('wa_sorunsuz_ayar', JSON.stringify(veri));
 
-      // Sunucuya da kaydet (1 saniye gecikmeli)
       clearTimeout(kayitZamanlayici);
       kayitZamanlayici = setTimeout(() => {
         fetch('/api/taslak-kaydet', {
@@ -695,11 +705,11 @@ app.get("/", (req, res) => {
           const yerel = JSON.parse(localStorage.getItem('wa_sorunsuz_ayar') || '{}');
           document.getElementById('hedefInput').value = d.kayitliAyarlar.hedefler || yerel.hedefler || '';
           document.getElementById('etiketInput').value = d.kayitliAyarlar.etiket || yerel.etiket || '';
-          document.getElementById('hizInput').value = d.kayitliAyarlar.hiz || yerel.hiz || 12;
+          document.getElementById('hizInput').value = d.kayitliAyarlar.hiz || yerel.hiz || 15;
           document.getElementById('modInput').value = d.kayitliAyarlar.mod || yerel.mod || 'sirali';
           document.getElementById('mesajInput').value = d.kayitliAyarlar.mesajlar || yerel.mesajlar || '';
           document.getElementById('isimInput').value = d.kayitliAyarlar.grupIsimleri || yerel.grupIsimleri || '';
-          document.getElementById('isimHizInput').value = d.kayitliAyarlar.isimHiz || yerel.isimHiz || 30;
+          document.getElementById('isimHizInput').value = d.kayitliAyarlar.isimHiz || yerel.isimHiz || 45;
         }
 
         const bBag = document.getElementById('bBaglanti');
